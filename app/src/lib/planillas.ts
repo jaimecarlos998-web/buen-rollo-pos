@@ -60,7 +60,7 @@ const PATRONES: [CampoComprobante, RegExp][] = [
   ['codigo', /^(c[oó]d(igo)?|ean|art(\.|[ií]culo)?|sku|cod\.?)\b/i],
   ['cantidad', /^(cant(idad)?|cant\.|unid(ades)?|u\.?)\b/i],
   ['descripcion', /^(desc(ripci[oó]n)?|detalle|producto|art[ií]culo|nombre)\b/i],
-  ['precio', /^(p(recio)?\.? ?unit|precio|p\. ?u\.?|valor unit|costo)/i],
+  ['precio', /^(p(recio)?\.? ?unit|precio|p\. ?u\.?|valor unit|costo|lista\s*\d)/i],
   ['descuento', /^(desc(uento|\.)?\s*%?$|dto|bonif)/i],
   ['total', /^(precio total|total|importe|subtotal|monto)/i],
 ]

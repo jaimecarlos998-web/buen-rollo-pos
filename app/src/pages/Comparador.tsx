@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Icono from '../components/Icono'
 import { useProductosDueno } from '../lib/catalogo'
 import { $, $2, fecha, filtrar, hoyISO, n, norm, parsearPrecio, pct, similitud } from '../lib/formato'
@@ -83,6 +83,24 @@ type Renglon = { desc: string; codigo: string; precio: number | null; producto: 
 type Mapeo = { fila: number; desc: number; precio: number; codigo: number }
 type Eq = { codigo_proveedor: string | null; descripcion_proveedor: string; producto_id: number }
 
+/** Parecido entre dos nombres de lista. "SECCIÓN · Variante": compara la variante sólo si la sección coincide. */
+function parecido(a: string, b: string) {
+  const [pa, va] = a.includes(' · ') ? a.split(' · ') : ['', a]
+  const [pb, vb] = b.includes(' · ') ? b.split(' · ') : ['', b]
+  if (pa && pb) return similitud(pa, pb) >= 0.8 ? similitud(va, vb) : 0
+  if (pa || pb) return similitud(va, vb) * 0.8
+  return similitud(a, b)
+}
+
+/** Precios de una lista vieja leída de un archivo, usando la columna de precio indicada */
+function previosDe(filas: unknown[][], m: Mapeo, colPrecio: number) {
+  return filas.slice(m.fila + 1).map((f) => ({
+    codigo: m.codigo >= 0 ? String(f[m.codigo] ?? '').replace(/^\*/, '').replace(/\.0+$/, '').trim() || null : null,
+    descripcion: String(f[m.desc] ?? '').trim(), producto_id: null as number | null,
+    precio: parsearPrecio(f[colPrecio]) ?? NaN, fecha_lista: '',
+  })).filter((r) => r.descripcion && r.precio > 0)
+}
+
 /** Encuentra la tabla de la lista (títulos en cualquier fila) o adivina las columnas */
 function detectarMapeo(filas: unknown[][]): Mapeo {
   const tablas = detectarTablas(filas).filter((t) => t.columnas.descripcion != null && (t.columnas.precio != null || t.columnas.total != null))
@@ -119,6 +137,8 @@ function SubirLista({ onListo }: { onListo: () => void }) {
   const [origen, setOrigen] = useState<'guardados' | 'archivo'>('guardados')
   const [viejo, setViejo] = useState<{ nombre: string; previos: typeof previos } | null>(null)
   const [leyendoViejo, setLeyendoViejo] = useState(false)
+  const [progreso, setProgreso] = useState('')
+  const viejoFilas = useRef<{ filas: unknown[][]; m: Mapeo } | null>(null)
 
   useEffect(() => { supabase.from('proveedores').select('nombre').order('nombre').then(({ data }) => setProveedores((data ?? []).map((p) => p.nombre))) }, [])
 
@@ -136,7 +156,7 @@ function SubirLista({ onListo }: { onListo: () => void }) {
   async function filasDeArchivo(file: File) {
     if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
       const { leerPdf } = await import('../lib/pdf')
-      return { filas: await leerPdf(file), libro: null }
+      try { return { filas: await leerPdf(file, setProgreso), libro: null } } finally { setProgreso('') }
     }
     const l = await leerArchivo(file)
     return { filas: l.filas(), libro: l }
@@ -150,11 +170,8 @@ function SubirLista({ onListo }: { onListo: () => void }) {
       const { filas } = await filasDeArchivo(file)
       const m = detectarMapeo(filas)
       if (m.desc < 0 || m.precio < 0) throw new Error('No encontré descripción y precio en la lista vieja')
-      const prev = filas.slice(m.fila + 1).map((f) => ({
-        codigo: m.codigo >= 0 ? String(f[m.codigo] ?? '').replace(/^\*/, '').replace(/\.0+$/, '').trim() || null : null,
-        descripcion: String(f[m.desc] ?? '').trim(), producto_id: null as number | null,
-        precio: parsearPrecio(f[m.precio]) ?? NaN, fecha_lista: '',
-      })).filter((r) => r.descripcion && r.precio > 0)
+      viejoFilas.current = { filas, m }
+      const prev = previosDe(filas, m, mapeo.precio >= 0 && crudo.length ? mapeo.precio : m.precio)
       if (!prev.length) throw new Error('No pude leer precios de la lista vieja')
       setViejo({ nombre: file.name, previos: prev })
     } catch (e) { setMsg(mensajeError(e)) } finally { setLeyendoViejo(false) }
@@ -180,6 +197,14 @@ function SubirLista({ onListo }: { onListo: () => void }) {
       if (r.producto_id && !prevProd.has(r.producto_id)) prevProd.set(r.producto_id, v)
     }
     const factor = 1 + ivaPct / 100
+    // renglones de la lista vieja que ya tienen pareja exacta (código o nombre) en la nueva: no se usan para parecidos
+    const usados = new Set<string>()
+    if (origen === 'archivo') for (const f of crudo.slice(mapeo.fila + 1)) {
+      const cod = mapeo.codigo >= 0 ? String(f[mapeo.codigo] ?? '').trim() : ''
+      if (cod && prevCod.has(cod)) usados.add('c:' + cod)
+      const d = norm(String(f[mapeo.desc] ?? ''))
+      if (prevDesc.has(d)) usados.add('d:' + d)
+    }
     return crudo.slice(mapeo.fila + 1).map((f, i) => {
       const desc = String(f[mapeo.desc] ?? '').trim()
       const codigo = mapeo.codigo >= 0 ? String(f[mapeo.codigo] ?? '').replace(/^\*/, '').replace(/\.0+$/, '').trim() : ''
@@ -200,8 +225,13 @@ function SubirLista({ onListo }: { onListo: () => void }) {
       if (!previo && desc && origen === 'archivo') {
         // listas con nombres levemente distintos: el renglón más parecido de la lista vieja
         let mejor: Previo | undefined, sc = 0
-        for (const r of fuente) { const x = similitud(desc, r.descripcion); if (x > sc) { sc = x; mejor = { precio: r.precio, fecha: r.fecha_lista } } }
-        if (sc >= 0.6) previo = mejor
+        for (const r of fuente) {
+          if (usados.has('d:' + norm(r.descripcion)) || (r.codigo && usados.has('c:' + r.codigo))) continue
+          if (codigo && r.codigo && codigo !== r.codigo) continue // códigos distintos: no es el mismo producto
+          const x = parecido(desc, r.descripcion)
+          if (x > sc) { sc = x; mejor = { precio: r.precio, fecha: r.fecha_lista } }
+        }
+        if (sc >= 0.75) previo = mejor
       }
       return { desc, codigo, precio, producto, estado, previo, incluir: c?.incluir ?? (!!desc && precio != null && precio > 0) }
     })
@@ -247,6 +277,16 @@ function SubirLista({ onListo }: { onListo: () => void }) {
   }
 
   const ncols = Math.max(0, ...crudo.slice(0, 60).map((f) => f.length))
+  // columnas que parecen de precio (Lista 1, Lista 2, Precio…)
+  const columnasPrecio = mapeo.fila >= 0 ? (crudo[mapeo.fila] ?? []).map((t, i) => (/^(lista\s*\d|precio)/i.test(String(t).trim()) ? i : -1)).filter((i) => i >= 0) : []
+  function elegirColumnaPrecio(c: number) {
+    setMapeo({ ...mapeo, precio: c })
+    // la lista vieja usa la misma columna (Lista 1 con Lista 1)
+    const v = viejoFilas.current
+    if (v && c < (v.filas[v.m.fila] ?? []).length) {
+      setViejo((x) => x && { ...x, previos: previosDe(v.filas, v.m, c) })
+    }
+  }
   const titulos = mapeo.fila >= 0 ? crudo[mapeo.fila] ?? [] : []
   const nombreCol = (c: number) => String(titulos[c] ?? '').trim() || `Columna ${String.fromCharCode(65 + c)}`
   const CHIP: Record<Renglon['estado'], string> = { equivalencia: 'text-emerald-700', codigo: 'text-emerald-700', sugerido: 'text-amber-700', sin: 'text-stone-500' }
@@ -276,15 +316,15 @@ function SubirLista({ onListo }: { onListo: () => void }) {
               <button onClick={() => setViejo(null)} className="text-stone-500 underline shrink-0">Cambiar</button>
             </div>
           ) : (
-            <label className={`btn-secundario w-full py-3 cursor-pointer ${leyendoViejo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendoViejo ? 'Leyendo…' : '1. Subir la lista VIEJA (PDF o Excel)'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivoViejo(e.target.files?.[0]); e.target.value = '' }} /></label>
+            <label className={`btn-secundario w-full py-3 cursor-pointer ${leyendoViejo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendoViejo ? (progreso || 'Leyendo…') : '1. Subir la lista VIEJA (PDF o Excel)'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivoViejo(e.target.files?.[0]); e.target.value = '' }} /></label>
           )
         )}
       </div>
 
       {!crudo.length && (
         <div className="tarjeta p-3 space-y-3">
-          <label className={`btn-primario w-full py-3 cursor-pointer ${leyendo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendo ? 'Leyendo…' : origen === 'archivo' ? '2. Subir la lista NUEVA (PDF o Excel)' : 'Subir PDF, Excel o CSV'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivo(e.target.files?.[0]); e.target.value = '' }} /></label>
-          <p className="text-xs text-stone-500 text-center">El PDF tiene que ser el que manda el proveedor (con texto). Si es una foto escaneada, pasalo a Excel.</p>
+          <label className={`btn-primario w-full py-3 cursor-pointer ${leyendo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendo ? (progreso || 'Leyendo…') : origen === 'archivo' ? '2. Subir la lista NUEVA (PDF o Excel)' : 'Subir PDF, Excel o CSV'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivo(e.target.files?.[0]); e.target.value = '' }} /></label>
+          <p className="text-xs text-stone-500 text-center">Si el PDF es una imagen o tiene el texto ilegible, la app lo lee como imagen (tarda 1 o 2 minutos la primera vez).</p>
           <div className="text-center text-sm text-stone-500">o pegá la lista (copiada de WhatsApp, PDF o mail)</div>
           <textarea value={texto} onChange={(e) => setTexto(e.target.value)} rows={5} className="campo font-mono text-sm" placeholder={'LAVANDINA X 5 LT   $3.950\nCLORO 5L   4.200'} />
           <button onClick={() => cargarFilas(leerTexto(texto))} disabled={!texto.trim()} className="btn-secundario w-full">Leer lista pegada</button>
@@ -314,6 +354,17 @@ function SubirLista({ onListo }: { onListo: () => void }) {
               <button onClick={() => { setCrudo([]); setLibro(null) }} className="text-sm text-stone-500 underline">Cargar otra lista</button>
             </div>
           </details>
+
+          {columnasPrecio.length > 1 && (
+            <div className="tarjeta p-3">
+              <span className="etiqueta">Esta lista tiene varios precios. Comparar usando</span>
+              <div className="flex gap-2 flex-wrap">
+                {columnasPrecio.map((c) => (
+                  <button key={c} onClick={() => elegirColumnaPrecio(c)} className={`px-3.5 py-2 rounded-xl border font-semibold text-sm ${mapeo.precio === c ? 'bg-marca text-white border-marca' : 'bg-white border-stone-300'}`}>{nombreCol(c)}</button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={ivaPct > 0} onChange={(e) => setIvaPct(e.target.checked ? 21 : 0)} className="w-5 h-5 accent-marca" />

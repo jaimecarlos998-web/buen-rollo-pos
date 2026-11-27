@@ -31,6 +31,7 @@ export default defineConfig({
       workbox: {
         navigateFallback: '/buen-rollo-pos/index.html',
         maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+        globIgnores: ['ocr/**'], // el OCR se descarga sólo cuando se usa
       },
     }),
   ],
