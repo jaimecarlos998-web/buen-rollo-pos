@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import Icono from '../components/Icono'
 import { useProductosDueno } from '../lib/catalogo'
 import { $, $2, fecha, filtrar, hoyISO, n, norm, parsearPrecio, pct, similitud } from '../lib/formato'
-import { adivinarColumnas, leerArchivo, leerTexto } from '../lib/planillas'
+import { adivinarColumnas, detectarTablas, leerArchivo, leerRenglones, leerTexto } from '../lib/planillas'
 import { mensajeError, supabase, type Producto } from '../lib/supabase'
 
 type Fila = { proveedor: string; producto_id: number; sku: string; nombre: string; costo_actual: number | null; precio_venta: number; precio_proveedor: number; fecha_lista: string; es_mas_barato: boolean; dif_vs_costo_pct: number | null }
@@ -14,7 +14,7 @@ export default function Comparador() {
       <div className="grid grid-cols-3 bg-stone-200/70 rounded-xl p-1">
         {(['factura', 'comparar', 'subir'] as const).map((v) => (
           <button key={v} onClick={() => setVista(v)} className={`py-2 rounded-lg font-semibold text-sm ${vista === v ? 'bg-white shadow-sm' : 'text-stone-600'}`}>
-            {v === 'factura' ? 'Por factura' : v === 'comparar' ? 'Todos los productos' : 'Subir lista'}
+            {v === 'factura' ? 'Por factura' : v === 'comparar' ? 'Todos los productos' : 'Lista nueva'}
           </button>
         ))}
       </div>
@@ -78,7 +78,24 @@ function Comparar() {
   )
 }
 
-type Renglon = { desc: string; codigo: string; precio: number | null; producto: Producto | null; score: number; incluir: boolean }
+type Previo = { precio: number; fecha: string }
+type Renglon = { desc: string; codigo: string; precio: number | null; producto: Producto | null; estado: 'equivalencia' | 'codigo' | 'sugerido' | 'sin'; incluir: boolean; previo?: Previo }
+type Mapeo = { fila: number; desc: number; precio: number; codigo: number }
+type Eq = { codigo_proveedor: string | null; descripcion_proveedor: string; producto_id: number }
+
+/** Encuentra la tabla de la lista (títulos en cualquier fila) o adivina las columnas */
+function detectarMapeo(filas: unknown[][]): Mapeo {
+  const tablas = detectarTablas(filas).filter((t) => t.columnas.descripcion != null && (t.columnas.precio != null || t.columnas.total != null))
+  if (tablas.length) {
+    const mejor = tablas.map((t) => ({ t, n: leerRenglones(filas, t).length })).sort((a, b) => b.n - a.n)[0].t
+    return { fila: mejor.fila, desc: mejor.columnas.descripcion!, precio: mejor.columnas.precio ?? mejor.columnas.total!, codigo: mejor.columnas.codigo ?? -1 }
+  }
+  const a = adivinarColumnas(filas)
+  return { fila: a.tieneEncabezado ? 0 : -1, desc: a.desc, precio: a.precio, codigo: a.codigo }
+}
+
+const FILTROS = [['todos', 'Todos'], ['subio', 'Aumentaron'], ['bajo', 'Bajaron'], ['igual', 'Sin cambio'], ['nuevo', 'Sin precio anterior']] as const
+type FiltroLista = (typeof FILTROS)[number][0]
 
 function SubirLista({ onListo }: { onListo: () => void }) {
   const { productos } = useProductosDueno()
@@ -86,47 +103,93 @@ function SubirLista({ onListo }: { onListo: () => void }) {
   const [proveedor, setProveedor] = useState('')
   const [dia, setDia] = useState(hoyISO())
   const [crudo, setCrudo] = useState<unknown[][]>([])
-  const [cols, setCols] = useState({ desc: -1, precio: -1, codigo: -1, tieneEncabezado: false })
+  const [mapeo, setMapeo] = useState<Mapeo>({ fila: -1, desc: -1, precio: -1, codigo: -1 })
   const [texto, setTexto] = useState('')
-  const [renglones, setRenglones] = useState<Renglon[]>([])
-  const [eligiendo, setEligiendo] = useState<number | null>(null)
-  const [msg, setMsg] = useState('')
-  const [guardando, setGuardando] = useState(false)
   const [libro, setLibro] = useState<{ hojas: string[]; filas: (h?: string) => unknown[][] } | null>(null)
+  const [ivaPct, setIvaPct] = useState(0)
+  const [eqs, setEqs] = useState<Eq[]>([])
+  const [previos, setPrevios] = useState<{ codigo: string | null; descripcion: string; producto_id: number | null; precio: number; fecha_lista: string }[]>([])
+  const [cambios, setCambios] = useState<Record<number, { producto?: Producto | null; incluir?: boolean }>>({})
+  const [eligiendo, setEligiendo] = useState<number | null>(null)
+  const [filtro, setFiltro] = useState<FiltroLista>('todos')
+  const [actualizarCostos, setActualizarCostos] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [leyendo, setLeyendo] = useState(false)
+  const [guardando, setGuardando] = useState(false)
 
   useEffect(() => { supabase.from('proveedores').select('nombre').order('nombre').then(({ data }) => setProveedores((data ?? []).map((p) => p.nombre))) }, [])
 
-  function cargarFilas(f: unknown[][]) {
-    setCrudo(f)
-    setCols(adivinarColumnas(f))
-  }
+  // precios anteriores y equivalencias de este proveedor (última factura o lista cargada)
+  useEffect(() => {
+    const prov = proveedores.find((p) => norm(p) === norm(proveedor))
+    if (!prov) { setEqs([]); setPrevios([]); return }
+    supabase.from('equivalencias').select('codigo_proveedor,descripcion_proveedor,producto_id,proveedores!inner(nombre)').eq('proveedores.nombre', prov)
+      .then(({ data }) => setEqs((data as unknown as Eq[]) ?? []))
+    supabase.from('precios_proveedor').select('codigo:codigo_proveedor,descripcion,producto_id,precio,fecha_lista,proveedores!inner(nombre)').eq('proveedores.nombre', prov)
+      .order('fecha_lista', { ascending: false }).order('id', { ascending: false }).limit(5000)
+      .then(({ data }) => setPrevios(((data as unknown as typeof previos) ?? []).map((r) => ({ ...r, precio: Number(r.precio) }))))
+  }, [proveedor, proveedores])
+
+  function cargarFilas(f: unknown[][]) { setCrudo(f); setMapeo(detectarMapeo(f)); setCambios({}); setMsg('') }
   async function alArchivo(file?: File) {
     if (!file) return
-    try { const l = await leerArchivo(file); setLibro(l); cargarFilas(l.filas()) } catch (e) { setMsg(mensajeError(e)) }
+    setLeyendo(true); setMsg('')
+    try {
+      if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+        const { leerPdf } = await import('../lib/pdf')
+        setLibro(null); cargarFilas(await leerPdf(file))
+      } else { const l = await leerArchivo(file); setLibro(l); cargarFilas(l.filas()) }
+    } catch (e) { setMsg(mensajeError(e)) } finally { setLeyendo(false) }
   }
 
-  // emparejar con mis productos
-  useEffect(() => {
-    if (cols.desc < 0 || cols.precio < 0 || !productos.length) { setRenglones([]); return }
-    const datos = crudo.slice(cols.tieneEncabezado ? 1 : 0)
-    const porCodigo = new Map(productos.filter((p) => p.codigo_barras).map((p) => [p.codigo_barras!, p]))
-    setRenglones(datos.map((f) => {
-      const desc = String(f[cols.desc] ?? '').trim()
-      const codigo = cols.codigo >= 0 ? String(f[cols.codigo] ?? '').replace(/^\*/, '').trim() : ''
-      const precio = parsearPrecio(f[cols.precio])
-      let producto: Producto | null = porCodigo.get(codigo) ?? null
-      let score = producto ? 1 : 0
-      if (!producto && desc) {
-        for (const p of productos) { const s = similitud(desc, p.nombre); if (s > score) { score = s; producto = p } }
-        if (score < 0.35) producto = null
+  const renglones: Renglon[] = useMemo(() => {
+    if (mapeo.desc < 0 || mapeo.precio < 0 || !productos.length) return []
+    const porId = new Map(productos.map((p) => [p.id, p]))
+    const porBarras = new Map(productos.filter((p) => p.codigo_barras).map((p) => [p.codigo_barras!, p]))
+    const prevCod = new Map<string, Previo>(), prevDesc = new Map<string, Previo>(), prevProd = new Map<number, Previo>()
+    for (const r of previos) { // vienen del más nuevo al más viejo: gana el primero
+      const v = { precio: r.precio, fecha: r.fecha_lista }
+      if (r.codigo && !prevCod.has(r.codigo)) prevCod.set(r.codigo, v)
+      if (!prevDesc.has(norm(r.descripcion))) prevDesc.set(norm(r.descripcion), v)
+      if (r.producto_id && !prevProd.has(r.producto_id)) prevProd.set(r.producto_id, v)
+    }
+    const factor = 1 + ivaPct / 100
+    return crudo.slice(mapeo.fila + 1).map((f, i) => {
+      const desc = String(f[mapeo.desc] ?? '').trim()
+      const codigo = mapeo.codigo >= 0 ? String(f[mapeo.codigo] ?? '').replace(/^\*/, '').replace(/\.0+$/, '').trim() : ''
+      const bruto = parsearPrecio(f[mapeo.precio])
+      const precio = bruto == null ? null : Math.round(bruto * factor * 100) / 100
+      let producto: Producto | null = null, estado: Renglon['estado'] = 'sin'
+      const eq = eqs.find((e) => codigo && e.codigo_proveedor === codigo) ?? eqs.find((e) => norm(e.descripcion_proveedor) === norm(desc))
+      if (eq && porId.get(eq.producto_id)) { producto = porId.get(eq.producto_id)!; estado = 'equivalencia' }
+      else if (codigo && porBarras.get(codigo)) { producto = porBarras.get(codigo)!; estado = 'codigo' }
+      else if (desc) {
+        let mejor: Producto | null = null, sc = 0
+        for (const p of productos) { const x = similitud(desc, p.nombre); if (x > sc) { sc = x; mejor = p } }
+        if (mejor && sc >= 0.45) { producto = mejor; estado = 'sugerido' }
       }
-      return { desc, codigo, precio, producto, score, incluir: !!desc && precio != null && precio > 0 }
-    }).filter((r) => r.desc || r.precio))
-  }, [crudo, cols, productos])
+      const c = cambios[i]
+      if (c && 'producto' in c) { producto = c.producto ?? null; estado = producto ? 'equivalencia' : 'sin' }
+      const previo = (codigo && prevCod.get(codigo)) || prevDesc.get(norm(desc)) || (producto ? prevProd.get(producto.id) : undefined)
+      return { desc, codigo, precio, producto, estado, previo, incluir: c?.incluir ?? (!!desc && precio != null && precio > 0) }
+    })
+  }, [crudo, mapeo, productos, eqs, previos, ivaPct, cambios])
+
+  const validos = renglones.map((r, i) => ({ r, i })).filter(({ r }) => r.desc && r.precio != null && r.precio > 0)
+  const comparados = validos.filter(({ r }) => r.previo)
+  const variacion = (r: Renglon) => (r.previo && r.precio != null ? ((r.precio - r.previo.precio) / r.previo.precio) * 100 : null)
+  const vars = comparados.map(({ r }) => variacion(r)!)
+  const promedio = vars.length ? vars.reduce((a, b) => a + b, 0) / vars.length : null
+  const subieron = vars.filter((v) => v > 0.05).length, bajaron = vars.filter((v) => v < -0.05).length
+  const maximo = comparados.reduce<{ r: Renglon; v: number } | null>((m, { r }) => { const v = variacion(r)!; return !m || v > m.v ? { r, v } : m }, null)
+  const visibles = validos.filter(({ r }) => {
+    const v = variacion(r)
+    return filtro === 'todos' || (filtro === 'nuevo' ? v == null : v != null && (filtro === 'subio' ? v > 0.05 : filtro === 'bajo' ? v < -0.05 : Math.abs(v) <= 0.05))
+  }).sort((a, b) => (variacion(b.r) ?? -999) - (variacion(a.r) ?? -999))
 
   async function guardar() {
     if (!proveedor.trim()) { setMsg('Elegí el proveedor'); return }
-    const sel = renglones.filter((r) => r.incluir && r.precio != null)
+    const sel = validos.filter(({ r }) => r.incluir).map(({ r }) => r)
     if (!sel.length) { setMsg('No hay renglones para guardar'); return }
     setGuardando(true); setMsg('')
     const { data: prov, error: e1 } = await supabase.from('proveedores').upsert({ nombre: proveedor.trim() }, { onConflict: 'nombre' }).select('id').single()
@@ -134,14 +197,23 @@ function SubirLista({ onListo }: { onListo: () => void }) {
     const { error } = await supabase.from('precios_proveedor').insert(sel.map((r) => ({
       proveedor_id: prov.id, producto_id: r.producto?.id ?? null, codigo_proveedor: r.codigo || null, descripcion: r.desc, precio: r.precio, fecha_lista: dia,
     })))
+    if (error) { setGuardando(false); setMsg(mensajeError(error)); return }
+    let actualizados = 0
+    if (actualizarCostos) {
+      for (const r of sel.filter((x) => x.producto && x.estado !== 'sugerido')) {
+        const { error: e } = await supabase.from('productos').update({ costo: r.precio }).eq('id', r.producto!.id)
+        if (!e) actualizados++
+      }
+    }
     setGuardando(false)
-    if (error) { setMsg(mensajeError(error)); return }
-    alert(`Lista guardada: ${sel.length} precios de ${proveedor} (${sel.filter((r) => r.producto).length} vinculados a tus productos).`)
+    alert(`Lista guardada: ${sel.length} precios de ${proveedor}.${actualizarCostos ? ` Se actualizó el costo de ${actualizados} producto(s).` : ''}`)
     onListo()
   }
 
-  const ncols = Math.max(0, ...crudo.slice(0, 20).map((f) => f.length))
-  const nombreCol = (c: number) => (cols.tieneEncabezado ? String(crudo[0]?.[c] ?? '') : '') || `Columna ${String.fromCharCode(65 + c)}`
+  const ncols = Math.max(0, ...crudo.slice(0, 60).map((f) => f.length))
+  const titulos = mapeo.fila >= 0 ? crudo[mapeo.fila] ?? [] : []
+  const nombreCol = (c: number) => String(titulos[c] ?? '').trim() || `Columna ${String.fromCharCode(65 + c)}`
+  const CHIP: Record<Renglon['estado'], string> = { equivalencia: 'text-emerald-700', codigo: 'text-emerald-700', sugerido: 'text-amber-700', sin: 'text-stone-500' }
 
   return (
     <div className="space-y-3">
@@ -150,65 +222,108 @@ function SubirLista({ onListo }: { onListo: () => void }) {
           <label className="etiqueta">Proveedor</label>
           <input list="provs2" value={proveedor} onChange={(e) => setProveedor(e.target.value)} className="campo" placeholder="Nombre del proveedor" />
           <datalist id="provs2">{proveedores.map((p) => <option key={p} value={p} />)}</datalist>
+          {proveedor && <p className="text-xs text-stone-500 mt-1">{previos.length ? `Tengo ${new Set(previos.map((p) => p.codigo || norm(p.descripcion))).size} precios anteriores de ${proveedor} (último: ${fecha(previos[0].fecha_lista)}) para comparar.` : 'No hay precios anteriores de este proveedor: se guarda como primera lista.'}</p>}
         </div>
-        <div><label className="etiqueta">Fecha de la lista</label><input type="date" value={dia} onChange={(e) => setDia(e.target.value)} className="campo" /></div>
+        <div><label className="etiqueta">Fecha de la lista nueva</label><input type="date" value={dia} onChange={(e) => setDia(e.target.value)} className="campo" /></div>
       </div>
 
       {!crudo.length && (
         <div className="tarjeta p-3 space-y-3">
-          <label className="btn-primario w-full py-3 cursor-pointer"><Icono n="subir" /> Subir Excel o CSV<input type="file" accept=".xlsx,.xls,.csv,.ods" className="hidden" onChange={(e) => alArchivo(e.target.files?.[0])} /></label>
+          <label className={`btn-primario w-full py-3 cursor-pointer ${leyendo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendo ? 'Leyendo…' : 'Subir PDF, Excel o CSV'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivo(e.target.files?.[0]); e.target.value = '' }} /></label>
+          <p className="text-xs text-stone-500 text-center">El PDF tiene que ser el que manda el proveedor (con texto). Si es una foto escaneada, pasalo a Excel.</p>
           <div className="text-center text-sm text-stone-500">o pegá la lista (copiada de WhatsApp, PDF o mail)</div>
-          <textarea value={texto} onChange={(e) => setTexto(e.target.value)} rows={6} className="campo font-mono text-sm" placeholder={'LAVANDINA AYUDIN 1L   $1.250\nDETERGENTE MAGISTRAL 500   2.890'} />
+          <textarea value={texto} onChange={(e) => setTexto(e.target.value)} rows={5} className="campo font-mono text-sm" placeholder={'LAVANDINA X 5 LT   $3.950\nCLORO 5L   4.200'} />
           <button onClick={() => cargarFilas(leerTexto(texto))} disabled={!texto.trim()} className="btn-secundario w-full">Leer lista pegada</button>
+          {msg && <p className="text-red-600 text-sm">{msg}</p>}
         </div>
       )}
 
       {crudo.length > 0 && (
         <>
-          <div className="tarjeta p-3 space-y-2">
-            {libro && libro.hojas.length > 1 && (
-              <div><label className="etiqueta">Hoja</label><select onChange={(e) => cargarFilas(libro.filas(e.target.value))} className="campo">{libro.hojas.map((h) => <option key={h}>{h}</option>)}</select></div>
-            )}
-            <div className="grid grid-cols-3 gap-2">
-              {(['desc', 'precio', 'codigo'] as const).map((k) => (
-                <div key={k}>
-                  <label className="etiqueta">{k === 'desc' ? 'Descripción' : k === 'precio' ? 'Precio' : 'Código (opc.)'}</label>
-                  <select value={cols[k]} onChange={(e) => setCols({ ...cols, [k]: Number(e.target.value) })} className="campo px-2 text-sm">
-                    <option value={-1}>—</option>
-                    {Array.from({ length: ncols }, (_, c) => <option key={c} value={c}>{nombreCol(c)}</option>)}
-                  </select>
-                </div>
-              ))}
+          <details className="tarjeta p-3" open={mapeo.desc < 0 || mapeo.precio < 0}>
+            <summary className="text-sm font-semibold cursor-pointer">Columnas de la lista {mapeo.desc >= 0 && mapeo.precio >= 0 ? `· ${validos.length} productos leídos` : '· revisar'}</summary>
+            <div className="space-y-2 mt-2">
+              {libro && libro.hojas.length > 1 && (
+                <div><label className="etiqueta">Hoja</label><select onChange={(e) => cargarFilas(libro.filas(e.target.value))} className="campo">{libro.hojas.map((h) => <option key={h}>{h}</option>)}</select></div>
+              )}
+              <div className="grid grid-cols-3 gap-2">
+                {(['desc', 'precio', 'codigo'] as const).map((k) => (
+                  <div key={k}>
+                    <label className="etiqueta">{k === 'desc' ? 'Descripción' : k === 'precio' ? 'Precio' : 'Código (opc.)'}</label>
+                    <select value={mapeo[k]} onChange={(e) => setMapeo({ ...mapeo, [k]: Number(e.target.value) })} className="campo px-2 text-sm">
+                      <option value={-1}>—</option>
+                      {Array.from({ length: ncols }, (_, c) => <option key={c} value={c}>{nombreCol(c)}</option>)}
+                    </select>
+                  </div>
+                ))}
+              </div>
+              <button onClick={() => { setCrudo([]); setLibro(null) }} className="text-sm text-stone-500 underline">Cargar otra lista</button>
             </div>
-            <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={cols.tieneEncabezado} onChange={(e) => setCols({ ...cols, tieneEncabezado: e.target.checked })} className="w-5 h-5 accent-marca" /> La primera fila son títulos</label>
-            <button onClick={() => { setCrudo([]); setLibro(null) }} className="text-sm text-stone-500 underline">Empezar de nuevo</button>
+          </details>
+
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={ivaPct > 0} onChange={(e) => setIvaPct(e.target.checked ? 21 : 0)} className="w-5 h-5 accent-marca" />
+            Los precios de la lista nueva no incluyen IVA: sumar
+            <input value={ivaPct || 21} onChange={(e) => setIvaPct(Number(e.target.value) || 0)} disabled={!ivaPct} className="campo w-16 py-1 px-2 num" inputMode="decimal" />%
+          </label>
+
+          {comparados.length > 0 ? (
+            <div className="tarjeta p-4">
+              <div className="etiqueta">Comparado con los precios anteriores de {proveedor}</div>
+              <div className="flex items-end justify-between gap-3 mt-1">
+                <div><div className={`text-3xl font-extrabold num ${promedio! > 0 ? 'text-red-600' : 'text-emerald-700'}`}>{pct(promedio)}</div><div className="text-xs text-stone-500">aumento promedio en {comparados.length} productos</div></div>
+                <div className="text-right text-sm"><div><b className="text-red-600">{subieron}</b> subieron · <b className="text-emerald-700">{bajaron}</b> bajaron</div><div className="text-stone-500">{comparados.length - subieron - bajaron} sin cambio · {validos.length - comparados.length} sin precio anterior</div></div>
+              </div>
+              {maximo && maximo.v > 0 && <p className="text-xs text-stone-600 mt-2">Mayor aumento: <b>{maximo.r.desc}</b> {pct(maximo.v)}</p>}
+            </div>
+          ) : (
+            proveedor && validos.length > 0 && <p className="tarjeta p-3 text-sm text-stone-600">No encontré precios anteriores de estos productos para {proveedor || 'este proveedor'}. Se van a guardar como referencia para la próxima lista.</p>
+          )}
+
+          <div className="flex gap-2 overflow-x-auto no-scrollbar -mx-3 px-3">
+            {FILTROS.map(([f, t]) => (
+              <button key={f} onClick={() => setFiltro(f)} className={`shrink-0 px-3 py-1.5 rounded-full text-sm font-semibold border ${filtro === f ? 'bg-marca text-white border-marca' : 'bg-white border-stone-300 text-stone-700'}`}>{t}</button>
+            ))}
           </div>
 
-          <div className="text-sm text-stone-600">{renglones.filter((r) => r.incluir).length} precios · {renglones.filter((r) => r.incluir && r.producto).length} vinculados a tus productos. Tocá un renglón para corregir el vínculo.</div>
           <ul className="tarjeta divide-y divide-stone-100">
-            {renglones.map((r, i) => (
-              <li key={i} className={`px-3 py-2 text-sm ${r.incluir ? '' : 'opacity-40'}`}>
-                <div className="flex items-start gap-2">
-                  <input type="checkbox" checked={r.incluir} onChange={(e) => setRenglones((rs) => rs.map((x, j) => (j === i ? { ...x, incluir: e.target.checked } : x)))} className="mt-0.5 w-4 h-4 accent-marca" />
-                  <div className="flex-1 min-w-0">
-                    <div className="font-medium">{r.desc || <i>sin descripción</i>}</div>
-                    <button onClick={() => setEligiendo(i)} className={`text-xs ${r.producto ? (r.score > 0.6 ? 'text-emerald-700' : 'text-amber-700') : 'text-stone-500'}`}>
-                      {r.producto ? `→ ${r.producto.nombre} (costo ${$(r.producto.costo)})` : '→ sin vincular (tocar para elegir)'}
-                    </button>
+            {visibles.map(({ r, i }) => {
+              const v = variacion(r)
+              return (
+                <li key={i} className={`px-3 py-2 text-sm ${r.incluir ? '' : 'opacity-40'}`}>
+                  <div className="flex items-start gap-2">
+                    <input type="checkbox" checked={r.incluir} onChange={(e) => setCambios((c) => ({ ...c, [i]: { ...c[i], incluir: e.target.checked } }))} className="mt-0.5 w-4 h-4 accent-marca" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium leading-tight">{r.codigo && <span className="text-stone-400">[{r.codigo}] </span>}{r.desc}</div>
+                      <button onClick={() => setEligiendo(i)} className={`text-xs ${CHIP[r.estado]}`}>
+                        {r.producto ? `→ ${r.producto.nombre}${r.estado === 'sugerido' ? ' (¿es este?)' : ''}` : '→ sin vincular (tocar para elegir)'}
+                      </button>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="font-bold num">{$2(r.precio)}</div>
+                      {r.previo ? (
+                        <div className="text-xs num"><span className="text-stone-400 line-through">{$2(r.previo.precio)}</span> <b className={v! > 0.05 ? 'text-red-600' : v! < -0.05 ? 'text-emerald-700' : 'text-stone-500'}>{pct(v)}</b></div>
+                      ) : <div className="text-[11px] text-sky-700">nuevo</div>}
+                    </div>
                   </div>
-                  <b className="num">{$(r.precio)}</b>
-                </div>
-              </li>
-            ))}
+                </li>
+              )
+            })}
+            {!visibles.length && <li className="p-4 text-center text-stone-500 text-sm">Nada para mostrar con este filtro</li>}
           </ul>
+
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" checked={actualizarCostos} onChange={(e) => setActualizarCostos(e.target.checked)} className="mt-0.5 w-5 h-5 accent-marca" />
+            <span>Actualizar también el <b>costo</b> de mis productos vinculados con estos precios <span className="text-stone-500">(los "¿es este?" no se tocan). Después revisá en Stock → "Margen bajo" cuáles conviene aumentar.</span></span>
+          </label>
           {msg && <p className="text-red-600">{msg}</p>}
-          <button onClick={guardar} disabled={guardando} className="btn-primario w-full py-3.5">{guardando ? 'Guardando…' : 'Guardar lista y comparar'}</button>
+          <button onClick={guardar} disabled={guardando || !validos.length} className="btn-primario w-full py-3.5">{guardando ? 'Guardando…' : 'Guardar lista nueva'}</button>
         </>
       )}
 
-      {eligiendo != null && (
+      {eligiendo != null && renglones[eligiendo] && (
         <ElegirProducto productos={productos} sugerencia={renglones[eligiendo].desc}
-          onElegir={(p) => { setRenglones((rs) => rs.map((x, j) => (j === eligiendo ? { ...x, producto: p, score: 1 } : x))); setEligiendo(null) }}
+          onElegir={(p) => { setCambios((c) => ({ ...c, [eligiendo]: { ...c[eligiendo], producto: p } })); setEligiendo(null) }}
           onCerrar={() => setEligiendo(null)} />
       )}
     </div>
