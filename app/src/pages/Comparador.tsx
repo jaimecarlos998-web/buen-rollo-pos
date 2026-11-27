@@ -116,6 +116,9 @@ function SubirLista({ onListo }: { onListo: () => void }) {
   const [msg, setMsg] = useState('')
   const [leyendo, setLeyendo] = useState(false)
   const [guardando, setGuardando] = useState(false)
+  const [origen, setOrigen] = useState<'guardados' | 'archivo'>('guardados')
+  const [viejo, setViejo] = useState<{ nombre: string; previos: typeof previos } | null>(null)
+  const [leyendoViejo, setLeyendoViejo] = useState(false)
 
   useEffect(() => { supabase.from('proveedores').select('nombre').order('nombre').then(({ data }) => setProveedores((data ?? []).map((p) => p.nombre))) }, [])
 
@@ -130,16 +133,38 @@ function SubirLista({ onListo }: { onListo: () => void }) {
       .then(({ data }) => setPrevios(((data as unknown as typeof previos) ?? []).map((r) => ({ ...r, precio: Number(r.precio) }))))
   }, [proveedor, proveedores])
 
+  async function filasDeArchivo(file: File) {
+    if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+      const { leerPdf } = await import('../lib/pdf')
+      return { filas: await leerPdf(file), libro: null }
+    }
+    const l = await leerArchivo(file)
+    return { filas: l.filas(), libro: l }
+  }
+
+  /** Lista VIEJA desde un archivo: se usa como precios anteriores */
+  async function alArchivoViejo(file?: File) {
+    if (!file) return
+    setLeyendoViejo(true); setMsg('')
+    try {
+      const { filas } = await filasDeArchivo(file)
+      const m = detectarMapeo(filas)
+      if (m.desc < 0 || m.precio < 0) throw new Error('No encontré descripción y precio en la lista vieja')
+      const prev = filas.slice(m.fila + 1).map((f) => ({
+        codigo: m.codigo >= 0 ? String(f[m.codigo] ?? '').replace(/^\*/, '').replace(/\.0+$/, '').trim() || null : null,
+        descripcion: String(f[m.desc] ?? '').trim(), producto_id: null as number | null,
+        precio: parsearPrecio(f[m.precio]) ?? NaN, fecha_lista: '',
+      })).filter((r) => r.descripcion && r.precio > 0)
+      if (!prev.length) throw new Error('No pude leer precios de la lista vieja')
+      setViejo({ nombre: file.name, previos: prev })
+    } catch (e) { setMsg(mensajeError(e)) } finally { setLeyendoViejo(false) }
+  }
+
   function cargarFilas(f: unknown[][]) { setCrudo(f); setMapeo(detectarMapeo(f)); setCambios({}); setMsg('') }
   async function alArchivo(file?: File) {
     if (!file) return
     setLeyendo(true); setMsg('')
-    try {
-      if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
-        const { leerPdf } = await import('../lib/pdf')
-        setLibro(null); cargarFilas(await leerPdf(file))
-      } else { const l = await leerArchivo(file); setLibro(l); cargarFilas(l.filas()) }
-    } catch (e) { setMsg(mensajeError(e)) } finally { setLeyendo(false) }
+    try { const r = await filasDeArchivo(file); setLibro(r.libro); cargarFilas(r.filas) } catch (e) { setMsg(mensajeError(e)) } finally { setLeyendo(false) }
   }
 
   const renglones: Renglon[] = useMemo(() => {
@@ -147,7 +172,8 @@ function SubirLista({ onListo }: { onListo: () => void }) {
     const porId = new Map(productos.map((p) => [p.id, p]))
     const porBarras = new Map(productos.filter((p) => p.codigo_barras).map((p) => [p.codigo_barras!, p]))
     const prevCod = new Map<string, Previo>(), prevDesc = new Map<string, Previo>(), prevProd = new Map<number, Previo>()
-    for (const r of previos) { // vienen del más nuevo al más viejo: gana el primero
+    const fuente = origen === 'archivo' ? viejo?.previos ?? [] : previos
+    for (const r of fuente) { // vienen del más nuevo al más viejo: gana el primero
       const v = { precio: r.precio, fecha: r.fecha_lista }
       if (r.codigo && !prevCod.has(r.codigo)) prevCod.set(r.codigo, v)
       if (!prevDesc.has(norm(r.descripcion))) prevDesc.set(norm(r.descripcion), v)
@@ -170,10 +196,16 @@ function SubirLista({ onListo }: { onListo: () => void }) {
       }
       const c = cambios[i]
       if (c && 'producto' in c) { producto = c.producto ?? null; estado = producto ? 'equivalencia' : 'sin' }
-      const previo = (codigo && prevCod.get(codigo)) || prevDesc.get(norm(desc)) || (producto ? prevProd.get(producto.id) : undefined)
+      let previo = (codigo && prevCod.get(codigo)) || prevDesc.get(norm(desc)) || (producto ? prevProd.get(producto.id) : undefined)
+      if (!previo && desc && origen === 'archivo') {
+        // listas con nombres levemente distintos: el renglón más parecido de la lista vieja
+        let mejor: Previo | undefined, sc = 0
+        for (const r of fuente) { const x = similitud(desc, r.descripcion); if (x > sc) { sc = x; mejor = { precio: r.precio, fecha: r.fecha_lista } } }
+        if (sc >= 0.6) previo = mejor
+      }
       return { desc, codigo, precio, producto, estado, previo, incluir: c?.incluir ?? (!!desc && precio != null && precio > 0) }
     })
-  }, [crudo, mapeo, productos, eqs, previos, ivaPct, cambios])
+  }, [crudo, mapeo, productos, eqs, previos, ivaPct, cambios, origen, viejo])
 
   const validos = renglones.map((r, i) => ({ r, i })).filter(({ r }) => r.desc && r.precio != null && r.precio > 0)
   const comparados = validos.filter(({ r }) => r.previo)
@@ -182,6 +214,10 @@ function SubirLista({ onListo }: { onListo: () => void }) {
   const promedio = vars.length ? vars.reduce((a, b) => a + b, 0) / vars.length : null
   const subieron = vars.filter((v) => v > 0.05).length, bajaron = vars.filter((v) => v < -0.05).length
   const maximo = comparados.reduce<{ r: Renglon; v: number } | null>((m, { r }) => { const v = variacion(r)!; return !m || v > m.v ? { r, v } : m }, null)
+  // productos que estaban en la lista vieja y no aparecen en la nueva
+  const faltantes = origen === 'archivo' && viejo
+    ? viejo.previos.filter((o) => !validos.some(({ r }) => (o.codigo && r.codigo === o.codigo) || norm(r.desc) === norm(o.descripcion) || similitud(r.desc, o.descripcion) >= 0.6))
+    : []
   const visibles = validos.filter(({ r }) => {
     const v = variacion(r)
     return filtro === 'todos' || (filtro === 'nuevo' ? v == null : v != null && (filtro === 'subio' ? v > 0.05 : filtro === 'bajo' ? v < -0.05 : Math.abs(v) <= 0.05))
@@ -227,9 +263,27 @@ function SubirLista({ onListo }: { onListo: () => void }) {
         <div><label className="etiqueta">Fecha de la lista nueva</label><input type="date" value={dia} onChange={(e) => setDia(e.target.value)} className="campo" /></div>
       </div>
 
+      <div className="tarjeta p-3 space-y-2">
+        <span className="etiqueta">Comparar la lista nueva contra</span>
+        <div className="grid grid-cols-2 gap-2">
+          <button onClick={() => setOrigen('guardados')} className={`px-3 py-2 rounded-xl border text-sm font-semibold ${origen === 'guardados' ? 'bg-marca text-white border-marca' : 'bg-white border-stone-300'}`}>Última factura / lista guardada</button>
+          <button onClick={() => setOrigen('archivo')} className={`px-3 py-2 rounded-xl border text-sm font-semibold ${origen === 'archivo' ? 'bg-marca text-white border-marca' : 'bg-white border-stone-300'}`}>Otro archivo (lista vieja)</button>
+        </div>
+        {origen === 'archivo' && (
+          viejo ? (
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-stone-50 px-3 py-2 text-sm">
+              <span>📄 <b>Lista vieja:</b> {viejo.nombre} · {viejo.previos.length} precios</span>
+              <button onClick={() => setViejo(null)} className="text-stone-500 underline shrink-0">Cambiar</button>
+            </div>
+          ) : (
+            <label className={`btn-secundario w-full py-3 cursor-pointer ${leyendoViejo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendoViejo ? 'Leyendo…' : '1. Subir la lista VIEJA (PDF o Excel)'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivoViejo(e.target.files?.[0]); e.target.value = '' }} /></label>
+          )
+        )}
+      </div>
+
       {!crudo.length && (
         <div className="tarjeta p-3 space-y-3">
-          <label className={`btn-primario w-full py-3 cursor-pointer ${leyendo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendo ? 'Leyendo…' : 'Subir PDF, Excel o CSV'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivo(e.target.files?.[0]); e.target.value = '' }} /></label>
+          <label className={`btn-primario w-full py-3 cursor-pointer ${leyendo ? 'opacity-60 pointer-events-none' : ''}`}><Icono n="subir" /> {leyendo ? 'Leyendo…' : origen === 'archivo' ? '2. Subir la lista NUEVA (PDF o Excel)' : 'Subir PDF, Excel o CSV'}<input type="file" accept=".pdf,.xlsx,.xls,.csv,.ods,application/pdf" className="hidden" onChange={(e) => { alArchivo(e.target.files?.[0]); e.target.value = '' }} /></label>
           <p className="text-xs text-stone-500 text-center">El PDF tiene que ser el que manda el proveedor (con texto). Si es una foto escaneada, pasalo a Excel.</p>
           <div className="text-center text-sm text-stone-500">o pegá la lista (copiada de WhatsApp, PDF o mail)</div>
           <textarea value={texto} onChange={(e) => setTexto(e.target.value)} rows={5} className="campo font-mono text-sm" placeholder={'LAVANDINA X 5 LT   $3.950\nCLORO 5L   4.200'} />
@@ -269,14 +323,20 @@ function SubirLista({ onListo }: { onListo: () => void }) {
 
           {comparados.length > 0 ? (
             <div className="tarjeta p-4">
-              <div className="etiqueta">Comparado con los precios anteriores de {proveedor}</div>
+              <div className="etiqueta">{origen === 'archivo' && viejo ? `Comparado con la lista vieja (${viejo.nombre})` : `Comparado con los precios anteriores de ${proveedor}`}</div>
               <div className="flex items-end justify-between gap-3 mt-1">
                 <div><div className={`text-3xl font-extrabold num ${promedio! > 0 ? 'text-red-600' : 'text-emerald-700'}`}>{pct(promedio)}</div><div className="text-xs text-stone-500">aumento promedio en {comparados.length} productos</div></div>
                 <div className="text-right text-sm"><div><b className="text-red-600">{subieron}</b> subieron · <b className="text-emerald-700">{bajaron}</b> bajaron</div><div className="text-stone-500">{comparados.length - subieron - bajaron} sin cambio · {validos.length - comparados.length} sin precio anterior</div></div>
               </div>
               {maximo && maximo.v > 0 && <p className="text-xs text-stone-600 mt-2">Mayor aumento: <b>{maximo.r.desc}</b> {pct(maximo.v)}</p>}
+              {faltantes.length > 0 && (
+                <details className="text-xs text-stone-600 mt-1"><summary className="cursor-pointer">{faltantes.length} producto(s) de la lista vieja ya no están en la nueva</summary>
+                  <ul className="mt-1 list-disc pl-4">{faltantes.map((f, k) => <li key={k}>{f.codigo ? `[${f.codigo}] ` : ''}{f.descripcion} · {$2(f.precio)}</li>)}</ul>
+                </details>
+              )}
             </div>
           ) : (
+            origen === 'archivo' && !viejo ? <p className="tarjeta p-3 text-sm text-amber-800">Subí también la lista vieja para ver la comparación.</p> :
             proveedor && validos.length > 0 && <p className="tarjeta p-3 text-sm text-stone-600">No encontré precios anteriores de estos productos para {proveedor || 'este proveedor'}. Se van a guardar como referencia para la próxima lista.</p>
           )}
 
