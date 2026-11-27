@@ -1,24 +1,24 @@
 import { useEffect, useMemo, useState } from 'react'
 import Icono from '../components/Icono'
 import { useProductosDueno } from '../lib/catalogo'
-import { $, fecha, filtrar, hoyISO, norm, parsearPrecio, pct, similitud } from '../lib/formato'
+import { $, $2, fecha, filtrar, hoyISO, n, norm, parsearPrecio, pct, similitud } from '../lib/formato'
 import { adivinarColumnas, leerArchivo, leerTexto } from '../lib/planillas'
 import { mensajeError, supabase, type Producto } from '../lib/supabase'
 
 type Fila = { proveedor: string; producto_id: number; sku: string; nombre: string; costo_actual: number | null; precio_venta: number; precio_proveedor: number; fecha_lista: string; es_mas_barato: boolean; dif_vs_costo_pct: number | null }
 
 export default function Comparador() {
-  const [vista, setVista] = useState<'comparar' | 'subir'>('comparar')
+  const [vista, setVista] = useState<'factura' | 'comparar' | 'subir'>('factura')
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-2 bg-stone-200/70 rounded-xl p-1">
-        {(['comparar', 'subir'] as const).map((v) => (
+      <div className="grid grid-cols-3 bg-stone-200/70 rounded-xl p-1">
+        {(['factura', 'comparar', 'subir'] as const).map((v) => (
           <button key={v} onClick={() => setVista(v)} className={`py-2 rounded-lg font-semibold text-sm ${vista === v ? 'bg-white shadow-sm' : 'text-stone-600'}`}>
-            {v === 'comparar' ? 'Comparar precios' : 'Subir lista de proveedor'}
+            {v === 'factura' ? 'Por factura' : v === 'comparar' ? 'Todos los productos' : 'Subir lista'}
           </button>
         ))}
       </div>
-      {vista === 'comparar' ? <Comparar /> : <SubirLista onListo={() => setVista('comparar')} />}
+      {vista === 'factura' ? <PorFactura /> : vista === 'comparar' ? <Comparar /> : <SubirLista onListo={() => setVista('comparar')} />}
     </div>
   )
 }
@@ -231,6 +231,144 @@ function ElegirProducto({ productos, sugerencia, onElegir, onCerrar }: { product
           <button onClick={() => onElegir(null)} className="btn-secundario w-full mt-3">No es ninguno de mis productos</button>
         </div>
       </div>
+    </div>
+  )
+}
+
+type CompraRef = { id: number; fecha: string; nro_comprobante: string | null; total: number; proveedor_id: number; proveedores: { nombre: string } | null }
+type ItemRef = { producto_id: number | null; nombre: string; cantidad: number; costo_unit: number }
+type ProdRef = { id: number; costo: number | null; precio: number }
+
+/** Toma la última factura de un proveedor como lista de referencia y la compara con lo que ofrecen los demás. */
+function PorFactura() {
+  const [compras, setCompras] = useState<CompraRef[]>([])
+  const [proveedor, setProveedor] = useState('')
+  const [compraId, setCompraId] = useState<number | null>(null)
+  const [items, setItems] = useState<ItemRef[]>([])
+  const [ofertas, setOfertas] = useState<Fila[]>([])
+  const [prods, setProds] = useState<Map<number, ProdRef>>(new Map())
+  const [soloMejores, setSoloMejores] = useState(false)
+  const [cargando, setCargando] = useState(true)
+
+  useEffect(() => {
+    Promise.all([
+      supabase.from('compras').select('id,fecha,nro_comprobante,total,proveedor_id,proveedores(nombre)').not('proveedor_id', 'is', null).order('fecha', { ascending: false }).order('id', { ascending: false }).limit(500),
+      supabase.rpc('comparar_precios'),
+    ]).then(([c, o]) => {
+      const lista = (c.data as unknown as CompraRef[]) ?? []
+      setCompras(lista)
+      setOfertas(((o.data as Fila[]) ?? []).map((f) => ({ ...f, precio_proveedor: Number(f.precio_proveedor) })))
+      if (lista.length) { setProveedor(lista[0].proveedores?.nombre ?? ''); setCompraId(lista[0].id) }
+      setCargando(false)
+    })
+  }, [])
+
+  const proveedores = useMemo(() => [...new Set(compras.map((c) => c.proveedores?.nombre ?? ''))].filter(Boolean).sort(), [compras])
+  const deEste = compras.filter((c) => c.proveedores?.nombre === proveedor)
+  const compra = compras.find((c) => c.id === compraId)
+
+  useEffect(() => {
+    if (!compraId) { setItems([]); return }
+    supabase.from('compra_items').select('producto_id,nombre,cantidad,costo_unit').eq('compra_id', compraId).order('id').then(async ({ data }) => {
+      const its = ((data as ItemRef[]) ?? []).map((i) => ({ ...i, cantidad: Number(i.cantidad), costo_unit: Number(i.costo_unit) }))
+      setItems(its)
+      const ids = its.map((i) => i.producto_id).filter((x): x is number => x != null)
+      if (ids.length) {
+        const { data: ps } = await supabase.from('productos').select('id,costo,precio').in('id', ids)
+        setProds(new Map(((ps as ProdRef[]) ?? []).map((p) => [p.id, { ...p, costo: p.costo == null ? null : Number(p.costo), precio: Number(p.precio) }])))
+      }
+    })
+  }, [compraId])
+
+  function elegirProveedor(nombre: string) {
+    setProveedor(nombre)
+    setCompraId(compras.find((c) => c.proveedores?.nombre === nombre)?.id ?? null)
+  }
+
+  // ofertas de OTROS proveedores por producto (último precio de cada uno)
+  const otros = useMemo(() => {
+    const m = new Map<number, Fila[]>()
+    for (const f of ofertas) if (f.proveedor !== proveedor) m.set(f.producto_id, [...(m.get(f.producto_id) ?? []), f])
+    m.forEach((v) => v.sort((a, b) => a.precio_proveedor - b.precio_proveedor))
+    return m
+  }, [ofertas, proveedor])
+
+  const filas = items.map((i) => {
+    const alt = i.producto_id != null ? otros.get(i.producto_id) ?? [] : []
+    const mejor = alt[0]
+    const ahorroUnit = mejor && mejor.precio_proveedor < i.costo_unit ? i.costo_unit - mejor.precio_proveedor : 0
+    return { i, alt, mejor, ahorroUnit, ahorro: ahorroUnit * i.cantidad, p: i.producto_id != null ? prods.get(i.producto_id) : undefined }
+  })
+  const totalFactura = filas.reduce((s, f) => s + f.i.cantidad * f.i.costo_unit, 0)
+  const ahorroTotal = filas.reduce((s, f) => s + f.ahorro, 0)
+  const conAlternativa = filas.filter((f) => f.alt.length).length
+  const mas_baratos = filas.filter((f) => f.ahorro > 0).length
+  const visibles = soloMejores ? filas.filter((f) => f.ahorro > 0) : filas
+
+  if (cargando) return <p className="text-stone-500">Cargando…</p>
+  if (!compras.length) return <div className="tarjeta p-6 text-center text-stone-600">Todavía no hay compras cargadas con proveedor. Cuando cargues una en Compras, la podés usar acá como referencia.</div>
+
+  return (
+    <div className="space-y-3">
+      <div className="tarjeta p-3 space-y-2">
+        <div>
+          <label className="etiqueta">Proveedor</label>
+          <select value={proveedor} onChange={(e) => elegirProveedor(e.target.value)} className="campo">
+            {proveedores.map((p) => <option key={p}>{p}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="etiqueta">Factura de referencia</label>
+          <select value={compraId ?? ''} onChange={(e) => setCompraId(Number(e.target.value))} className="campo">
+            {deEste.map((c, k) => (
+              <option key={c.id} value={c.id}>{k === 0 ? 'Última · ' : ''}{fecha(c.fecha)}{c.nro_comprobante ? ` · ${c.nro_comprobante}` : ''} · {$(c.total)}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {compra && (
+        <div className="tarjeta p-4">
+          <div className="flex justify-between items-end">
+            <div><div className="etiqueta">Factura de {proveedor}</div><div className="text-2xl font-extrabold num">{$(totalFactura)}</div><div className="text-xs text-stone-500">{items.length} productos · {conAlternativa} con precio de otro proveedor</div></div>
+            <div className="text-right">
+              <div className="etiqueta">Ahorro posible</div>
+              <div className={`text-2xl font-extrabold num ${ahorroTotal > 0 ? 'text-emerald-700' : 'text-stone-400'}`}>{$(ahorroTotal)}</div>
+              <div className="text-xs text-stone-500">{mas_baratos} producto(s) más baratos en otro lado</div>
+            </div>
+          </div>
+          {conAlternativa === 0 && <p className="text-sm text-amber-800 mt-2">Ningún producto de esta factura tiene precio cargado de otro proveedor. Subí la lista de otro proveedor (pestaña «Subir lista») o cargá sus facturas para poder comparar.</p>}
+        </div>
+      )}
+
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={soloMejores} onChange={(e) => setSoloMejores(e.target.checked)} className="w-5 h-5 accent-marca" /> Mostrar sólo los que están más baratos en otro proveedor</label>
+
+      <ul className="space-y-2">
+        {visibles.map(({ i, alt, mejor, ahorro, p }, k) => (
+          <li key={k} className={`tarjeta p-3 ${ahorro > 0 ? 'ring-2 ring-emerald-200' : ''}`}>
+            <div className="flex justify-between gap-2">
+              <div className="font-semibold leading-tight">{i.nombre}<span className="block text-xs font-normal text-stone-500">Compraste {n(i.cantidad)} u. · vendés a {$(p?.precio)}</span></div>
+              <div className="text-right shrink-0"><div className="text-xs text-stone-500">{proveedor}</div><div className="font-bold num">{$2(i.costo_unit)}</div></div>
+            </div>
+            {alt.length > 0 ? (
+              <div className="mt-2 space-y-1">
+                {alt.map((o) => {
+                  const dif = ((o.precio_proveedor - i.costo_unit) / i.costo_unit) * 100
+                  return (
+                    <div key={o.proveedor} className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-sm ${o === mejor && dif < 0 ? 'bg-emerald-50 ring-1 ring-emerald-200' : 'bg-stone-50'}`}>
+                      <span>{o === mejor && dif < 0 && '🏆 '}<b>{o.proveedor}</b> <span className="text-xs text-stone-500">{fecha(o.fecha_lista)}</span></span>
+                      <span className="num"><b>{$2(o.precio_proveedor)}</b> <span className={dif > 0 ? 'text-red-600' : dif < 0 ? 'text-emerald-700' : 'text-stone-500'}>{pct(dif)}</span></span>
+                    </div>
+                  )
+                })}
+                {ahorro > 0 && <p className="text-xs text-emerald-800">Con {mejor!.proveedor} te habrías ahorrado <b className="num">{$(ahorro)}</b> en esta compra.</p>}
+              </div>
+            ) : (
+              <p className="text-xs text-stone-400 mt-1">{i.producto_id == null ? 'No está vinculado a un producto.' : 'Sin precios de otros proveedores.'}</p>
+            )}
+          </li>
+        ))}
+      </ul>
     </div>
   )
 }
