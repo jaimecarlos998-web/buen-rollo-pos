@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { mensajeError, pinAPassword, supabase } from '../lib/supabase'
 import Icono from '../components/Icono'
+import { pinGuardado } from '../lib/pinGuardado'
 
 type Usuario = { nombre: string; email: string }
 const K_USUARIOS = 'br-usuarios-login'
@@ -13,6 +14,7 @@ export default function Login() {
   const [pin, setPin] = useState('')
   const [error, setError] = useState('')
   const [enviando, setEnviando] = useState(false)
+  const [recordar, setRecordar] = useState(false)
 
   useEffect(() => {
     supabase.rpc('usuarios_login').then(({ data, error }) => {
@@ -23,12 +25,26 @@ export default function Login() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  async function entrar(p: string) {
-    if (!elegido) return
+  async function entrar(p: string, u: Usuario | null = elegido, guardar = recordar) {
+    if (!u) return
     setEnviando(true); setError('')
-    const { error } = await supabase.auth.signInWithPassword({ email: elegido.email, password: pinAPassword(p) })
+    const { error } = await supabase.auth.signInWithPassword({ email: u.email, password: pinAPassword(p) })
     setEnviando(false)
-    if (error) { setError(mensajeError(error)); setPin('') }
+    if (error) {
+      // si el PIN guardado ya no sirve (lo cambiaron), se olvida y se pide de nuevo
+      if (pinGuardado.tiene(u.email)) pinGuardado.olvidar(u.email)
+      setError(mensajeError(error)); setPin('')
+      return
+    }
+    if (guardar) pinGuardado.guardar(u.email, p)
+  }
+
+  function elegir(u: Usuario) {
+    setError(''); setPin('')
+    const guardado = pinGuardado.obtener(u.email)
+    setElegido(u)
+    setRecordar(!!guardado)
+    if (guardado) entrar(guardado, u, true)
   }
 
   function tecla(k: string) {
@@ -50,9 +66,10 @@ export default function Login() {
       {!elegido ? (
         <div className="w-full max-w-sm grid grid-cols-2 gap-3">
           {usuarios.map((u) => (
-            <button key={u.email} onClick={() => { setElegido(u); setError('') }} className="rounded-2xl bg-white/10 hover:bg-white/20 active:scale-95 transition py-6 flex flex-col items-center gap-2">
+            <button key={u.email} onClick={() => elegir(u)} className="rounded-2xl bg-white/10 hover:bg-white/20 active:scale-95 transition py-6 flex flex-col items-center gap-2">
               <span className="w-12 h-12 rounded-full bg-white text-marca grid place-items-center text-xl font-bold">{u.nombre[0]}</span>
               <span className="font-semibold">{u.nombre}</span>
+              {pinGuardado.tiene(u.email) && <span className="text-[11px] text-teal-100 -mt-1">PIN guardado</span>}
             </button>
           ))}
           {!usuarios.length && !error && <p className="col-span-2 text-center text-teal-100">Cargando usuarios…</p>}
@@ -73,7 +90,11 @@ export default function Login() {
               ) : <span key={i} />,
             )}
           </div>
-          <button onClick={() => { setElegido(null); setPin(''); setError('') }} className="mt-6 w-full text-teal-100 underline underline-offset-4">
+          <label className="mt-5 flex items-center justify-center gap-2 text-sm text-teal-50">
+            <input type="checkbox" checked={recordar} onChange={(e) => { setRecordar(e.target.checked); if (!e.target.checked && elegido) pinGuardado.olvidar(elegido.email) }} className="w-5 h-5 accent-amber-400" />
+            Recordar mi PIN en este dispositivo
+          </label>
+          <button onClick={() => { setElegido(null); setPin(''); setError('') }} className="mt-4 w-full text-teal-100 underline underline-offset-4">
             Cambiar de usuario
           </button>
         </div>

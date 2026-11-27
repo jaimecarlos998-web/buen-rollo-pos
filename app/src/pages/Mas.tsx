@@ -1,9 +1,13 @@
 import { Link } from 'react-router-dom'
 import { useAuth } from '../auth'
+import { useState } from 'react'
 import Icono from '../components/Icono'
+import { pinGuardado } from '../lib/pinGuardado'
 
 export default function Mas() {
-  const { esDueno, perfil, salir } = useAuth()
+  const { esDueno, perfil, sesion, salir } = useAuth()
+  const email = sesion?.user.email ?? ''
+  const [guardado, setGuardado] = useState(() => pinGuardado.tiene(email))
   const items = [
     ...(esDueno ? [
       { to: '/resumen', n: 'grafico', t: 'Resumen del negocio', d: 'Ventas, ganancia, stock y más vendidos' },
@@ -26,6 +30,11 @@ export default function Mas() {
         ))}
       </ul>
       <button onClick={() => confirm('¿Cerrar sesión?') && salir()} className="btn-secundario w-full"><Icono n="salir" /> Salir ({perfil?.nombre})</button>
+      {guardado && (
+        <button onClick={() => { pinGuardado.olvidar(email); setGuardado(false) }} className="w-full text-sm text-stone-500 underline">
+          Olvidar mi PIN guardado en este dispositivo
+        </button>
+      )}
       <p className="text-center text-xs text-stone-400">Tip: en el celular, abrí el menú del navegador y elegí “Agregar a pantalla de inicio”.</p>
     </div>
   )
