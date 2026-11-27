@@ -26,7 +26,7 @@ const SUPABASE_KEY = 'sb_publishable_cO_R_m86IAGkoRVAw9jobQ_2yzGCTC0';
 const HOJAS = {
   productos: {
     nombre: 'Productos',
-    encabezados: ['SKU', 'Producto', 'Código de barras', 'Costo', 'Precio venta', 'Stock', 'Stock mínimo', 'Estado', 'Margen %', 'Activo', 'Actualizado', '_stock_original', '_editado'],
+    encabezados: ['SKU', 'Producto', 'Categoría', 'Código de barras', 'Costo', 'Precio venta', 'Stock', 'Stock mínimo', 'Estado', 'Margen %', 'Activo', 'Actualizado', '_stock_original', '_editado'],
   },
   ventas: {
     nombre: 'Ventas',
@@ -130,6 +130,7 @@ function subirProductos_() {
       fila: i + 2,
       sku: String(r[col('SKU')] || '').trim(),
       nombre: String(r[col('Producto')]).trim(),
+      categoria: String(r[col('Categoría')] || '').trim(),
       codigo_barras: String(r[col('Código de barras')] || '').trim(),
       costo: numero_(r[col('Costo')]),
       precio: numero_(r[col('Precio venta')]),
@@ -209,7 +210,7 @@ function subirPrecios_() {
 // ───────────────────────── Escritura ─────────────────────────
 function escribirProductos_(productos) {
   // agrega las columnas internas: stock original (para ajustar por diferencia) y "editado"
-  var filas = productos.map(function (p) { return p.concat([p[5], false]); });
+  var filas = productos.map(function (p) { return p.concat([p[6], false]); }); // p[6] = stock
   escribir_(HOJAS.productos, filas);
 }
 
@@ -259,7 +260,7 @@ function prepararHojas_() {
   var p = hoja_(HOJAS.productos);
   var ip = HOJAS.productos.encabezados.indexOf('_stock_original') + 1;
   p.hideColumns(ip, 2);
-  p.getRange('D:E').setNumberFormat('$ #,##0.##');
+  p.getRange('E:F').setNumberFormat('$ #,##0.##');
   hoja_(HOJAS.ventas).getRange('F:G').setNumberFormat('$ #,##0');
   hoja_(HOJAS.compras).getRange('H:K').setNumberFormat('$ #,##0.##');
   hoja_(HOJAS.precios).getRange('E:E').setNumberFormat('$ #,##0.##');
