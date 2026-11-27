@@ -251,6 +251,7 @@ function escribirEstado_(t) { hoja_(HOJAS.resumen).getRange('B9').setValue(t); }
 function prepararHojas_() {
   [HOJAS.productos, HOJAS.ventas, HOJAS.compras, HOJAS.precios, HOJAS.equivalencias].forEach(function (def) {
     var h = hoja_(def);
+    if (h.getMaxColumns() < def.encabezados.length) h.insertColumnsAfter(h.getMaxColumns(), def.encabezados.length - h.getMaxColumns());
     var enc = h.getRange(1, 1, 1, def.encabezados.length);
     if (enc.getValues()[0].join('|') !== def.encabezados.join('|')) {
       enc.setValues([def.encabezados]).setFontWeight('bold').setBackground('#0f766e').setFontColor('#ffffff');
@@ -259,6 +260,7 @@ function prepararHojas_() {
   });
   var p = hoja_(HOJAS.productos);
   var ip = HOJAS.productos.encabezados.indexOf('_stock_original') + 1;
+  p.showColumns(1, ip - 1);
   p.hideColumns(ip, 2);
   p.getRange('E:F').setNumberFormat('$ #,##0.##');
   hoja_(HOJAS.ventas).getRange('F:G').setNumberFormat('$ #,##0');
