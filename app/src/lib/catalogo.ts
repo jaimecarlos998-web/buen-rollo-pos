@@ -10,7 +10,8 @@ export function useCatalogo() {
 
   const recargar = useCallback(async () => {
     setCargando(true)
-    const { data, error } = await supabase.rpc('catalogo')
+    let { data, error } = await supabase.rpc('catalogo_venta')
+    if (error) ({ data, error } = await supabase.rpc('catalogo'))
     setCargando(false)
     if (error) { setError(error.message); return }
     setError('')

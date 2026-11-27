@@ -20,6 +20,7 @@ export type Producto = {
   stock: number
   stock_minimo: number
   activo?: boolean
+  categoria?: string | null
 }
 
 export type Perfil = { id: string; nombre: string; rol: 'dueno' | 'empleado'; activo: boolean }

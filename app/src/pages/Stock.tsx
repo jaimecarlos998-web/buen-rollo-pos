@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useAuth } from '../auth'
 import Icono from '../components/Icono'
 const Escaner = lazy(() => import('../components/Escaner'))
@@ -26,6 +27,18 @@ function Filtros({ filtro, setFiltro, conteos, dueno }: { filtro: Filtro; setFil
   )
 }
 
+const SIN_CAT = '(Sin categoría)'
+function FiltroCategoria({ productos, valor, setValor }: { productos: Producto[]; valor: string; setValor: (v: string) => void }) {
+  const cats = useMemo(() => [...new Set(productos.map((p) => p.categoria || SIN_CAT))].sort((a, b) => a.localeCompare(b, 'es')), [productos])
+  return (
+    <select value={valor} onChange={(e) => setValor(e.target.value)} className="campo py-2">
+      <option value="">Todas las categorías</option>
+      {cats.map((c) => <option key={c} value={c}>{c} ({productos.filter((p) => (p.categoria || SIN_CAT) === c).length})</option>)}
+    </select>
+  )
+}
+const porCategoria = (ps: Producto[], cat: string) => (cat ? ps.filter((p) => (p.categoria || SIN_CAT) === cat) : ps)
+
 function aplicar(ps: Producto[], f: Filtro, margenMin: number) {
   switch (f) {
     case 'reponer': return ps.filter((p) => p.stock <= p.stock_minimo)
@@ -40,14 +53,17 @@ function StockEmpleado() {
   const { productos, cargando, recargar } = useCatalogo()
   const [q, setQ] = useState('')
   const [filtro, setFiltro] = useState<Filtro>('todos')
-  const conteos = useMemo(() => Object.fromEntries((['todos', 'reponer', 'negativo', 'sin_precio', 'margen'] as Filtro[]).map((f) => [f, aplicar(productos, f, 0).length])) as Record<Filtro, number>, [productos])
-  const lista = useMemo(() => filtrar(aplicar(productos, filtro, 0), q, 500), [productos, filtro, q])
+  const [cat, setCat] = useState('')
+  const enCat = useMemo(() => porCategoria(productos, cat), [productos, cat])
+  const conteos = useMemo(() => Object.fromEntries((['todos', 'reponer', 'negativo', 'sin_precio', 'margen'] as Filtro[]).map((f) => [f, aplicar(enCat, f, 0).length])) as Record<Filtro, number>, [enCat])
+  const lista = useMemo(() => filtrar(aplicar(enCat, filtro, 0), q, 500), [enCat, filtro, q])
   return (
     <div className="space-y-3">
       <div className="flex gap-2">
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Buscar…" className="campo" />
         <button onClick={recargar} className="btn-secundario" disabled={cargando}>{cargando ? '…' : 'Actualizar'}</button>
       </div>
+      <FiltroCategoria productos={productos} valor={cat} setValor={setCat} />
       <Filtros filtro={filtro} setFiltro={setFiltro} conteos={conteos} dueno={false} />
       <ul className="tarjeta divide-y divide-stone-100">
         {lista.map((p) => (
@@ -73,9 +89,12 @@ function StockDueno() {
   const [filtro, setFiltro] = useState<Filtro>('todos')
   const [editando, setEditando] = useState<Producto | 'nuevo' | null>(null)
   const margenMin = config.margen_objetivo * 0.5
+  const [cat, setCat] = useState('')
+  const enCat = useMemo(() => porCategoria(productos, cat), [productos, cat])
+  const categorias = useMemo(() => [...new Set(productos.map((p) => p.categoria).filter(Boolean) as string[])].sort((a, b) => a.localeCompare(b, 'es')), [productos])
 
-  const conteos = useMemo(() => Object.fromEntries((['todos', 'reponer', 'negativo', 'sin_precio', 'margen'] as Filtro[]).map((f) => [f, aplicar(productos, f, margenMin).length])) as Record<Filtro, number>, [productos, margenMin])
-  const lista = useMemo(() => filtrar(aplicar(productos, filtro, margenMin), q, 1000), [productos, filtro, q, margenMin])
+  const conteos = useMemo(() => Object.fromEntries((['todos', 'reponer', 'negativo', 'sin_precio', 'margen'] as Filtro[]).map((f) => [f, aplicar(enCat, f, margenMin).length])) as Record<Filtro, number>, [enCat, margenMin])
+  const lista = useMemo(() => filtrar(aplicar(enCat, filtro, margenMin), q, 1000), [enCat, filtro, q, margenMin])
   const valor = useMemo(() => productos.reduce((a, p) => ({ costo: a.costo + Math.max(p.stock, 0) * (Number(p.costo) || 0), venta: a.venta + Math.max(p.stock, 0) * p.precio }), { costo: 0, venta: 0 }), [productos])
 
   return (
@@ -88,7 +107,9 @@ function StockDueno() {
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Buscar…" className="campo" />
         <button onClick={() => setEditando('nuevo')} className="btn-primario px-3" aria-label="Nuevo producto"><Icono n="sumar" /></button>
       </div>
+      <FiltroCategoria productos={productos} valor={cat} setValor={setCat} />
       <Filtros filtro={filtro} setFiltro={setFiltro} conteos={conteos} dueno />
+      {filtro === 'reponer' && <Link to="/pedidos" className="btn-secundario w-full"><Icono n="camion" /> Armar pedido a proveedores</Link>}
       {cargando && <p className="text-stone-500 text-sm">Cargando…</p>}
       <ul className="tarjeta divide-y divide-stone-100">
         {lista.map((p) => {
@@ -113,7 +134,7 @@ function StockDueno() {
       <button onClick={recargar} className="btn-secundario w-full">Actualizar</button>
 
       {editando && (
-        <EditarProducto producto={editando === 'nuevo' ? null : editando} margen={config.margen_objetivo} redondeo={config.redondeo}
+        <EditarProducto producto={editando === 'nuevo' ? null : editando} categorias={categorias} margen={config.margen_objetivo} redondeo={config.redondeo}
           onCerrar={() => setEditando(null)}
           onEliminado={(id) => { setProductos((ps) => ps.filter((x) => x.id !== id)); setEditando(null) }}
           onGuardado={(p) => { setProductos((ps) => (ps.some((x) => x.id === p.id) ? ps.map((x) => (x.id === p.id ? p : x)) : [...ps, p].sort((a, b) => a.nombre.localeCompare(b.nombre)))); setEditando(null) }} />
@@ -124,9 +145,9 @@ function StockDueno() {
 
 type Hist = { fecha: string; costo_anterior: number | null; costo_nuevo: number | null; precio_anterior: number | null; precio_nuevo: number | null; motivo: string }
 
-function EditarProducto({ producto, margen, redondeo, onCerrar, onGuardado, onEliminado }: { producto: Producto | null; margen: number; redondeo: number; onCerrar: () => void; onGuardado: (p: Producto) => void; onEliminado: (id: number) => void }) {
+function EditarProducto({ producto, categorias, margen, redondeo, onCerrar, onGuardado, onEliminado }: { producto: Producto | null; categorias: string[]; margen: number; redondeo: number; onCerrar: () => void; onGuardado: (p: Producto) => void; onEliminado: (id: number) => void }) {
   const [f, setF] = useState({
-    nombre: producto?.nombre ?? '', sku: producto?.sku ?? '', codigo_barras: producto?.codigo_barras ?? '',
+    nombre: producto?.nombre ?? '', categoria: producto?.categoria ?? '', sku: producto?.sku ?? '', codigo_barras: producto?.codigo_barras ?? '',
     costo: producto?.costo?.toString() ?? '', precio: producto?.precio?.toString() ?? '',
     stock: producto?.stock?.toString() ?? '0', stock_minimo: producto?.stock_minimo?.toString() ?? '2', activo: producto?.activo ?? true,
   })
@@ -172,7 +193,7 @@ function EditarProducto({ producto, margen, redondeo, onCerrar, onGuardado, onEl
     let sku = f.sku.trim().toUpperCase()
     if (!sku) { const { data } = await supabase.rpc('nuevo_sku', { p_nombre: f.nombre }); sku = data as string }
     const fila = {
-      nombre: f.nombre.trim().toUpperCase(), sku, codigo_barras: f.codigo_barras.trim() || null,
+      nombre: f.nombre.trim().toUpperCase(), categoria: f.categoria.trim() || null, sku, codigo_barras: f.codigo_barras.trim() || null,
       costo, precio: precio ?? 0, stock: num(f.stock) ?? 0, stock_minimo: num(f.stock_minimo) ?? 2, activo: f.activo,
     }
     const r = producto
@@ -193,6 +214,10 @@ function EditarProducto({ producto, margen, redondeo, onCerrar, onGuardado, onEl
             <button onClick={onCerrar} className="p-2 rounded-full bg-white border border-stone-200"><Icono n="x" /></button>
           </div>
           <div><label className="etiqueta">Nombre</label><input value={f.nombre} onChange={set('nombre')} className="campo" /></div>
+          <div><label className="etiqueta">Categoría</label>
+            <input list="categorias" value={f.categoria} onChange={set('categoria')} className="campo" placeholder="Elegí o escribí una nueva" />
+            <datalist id="categorias">{categorias.map((c) => <option key={c} value={c} />)}</datalist>
+          </div>
           <div className="grid grid-cols-2 gap-2">
             <div><label className="etiqueta">SKU {!producto && !skuManual && f.sku && <span className="normal-case font-normal text-emerald-700">· automático</span>}</label><input value={f.sku} onChange={(e) => { setSkuManual(e.target.value.trim() !== ''); setF({ ...f, sku: e.target.value.toUpperCase() }) }} className="campo" placeholder="Se genera con el nombre" /></div>
             <div><label className="etiqueta">Código de barras</label>
