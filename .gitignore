@@ -3,4 +3,4 @@ dist/
 .DS_Store
 *.local
 __pycache__/
-public/ocr/
+app/public/ocr/
