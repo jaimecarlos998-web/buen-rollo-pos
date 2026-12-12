@@ -11,6 +11,7 @@ export default function Mas() {
   const items = [
     ...(esDueno ? [
       { to: '/resumen', n: 'grafico', t: 'Resumen del negocio', d: 'Ventas, ganancia, stock y más vendidos' },
+      { to: '/importar-precios', n: 'subir', t: 'Importar precios de venta', d: 'Actualizá todos los precios desde un Excel' },
       { to: '/pedidos', n: 'camion', t: 'Pedido a proveedores', d: 'Qué pedir según ventas y stock, por WhatsApp' },
       { to: '/comparador', n: 'balanza', t: 'Comparador de proveedores', d: 'Subí listas de precios y compará' },
       { to: '/equivalencias', n: 'lista', t: 'Equivalencias de proveedores', d: 'Nombre en la factura → tu nombre corto' },

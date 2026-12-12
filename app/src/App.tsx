@@ -12,6 +12,7 @@ const Comparador = lazy(() => import('./pages/Comparador'))
 const Resumen = lazy(() => import('./pages/Resumen'))
 const Equivalencias = lazy(() => import('./pages/Equivalencias'))
 const Pedidos = lazy(() => import('./pages/Pedidos'))
+const ImportarPrecios = lazy(() => import('./pages/ImportarPrecios'))
 import Envios from './pages/Envios'
 import Ajustes from './pages/Ajustes'
 import Mas from './pages/Mas'
@@ -81,6 +82,7 @@ export default function App() {
           {esDueno && <Route path="/resumen" element={<Resumen />} />}
           {esDueno && <Route path="/equivalencias" element={<Equivalencias />} />}
           {esDueno && <Route path="/pedidos" element={<Pedidos />} />}
+          {esDueno && <Route path="/importar-precios" element={<ImportarPrecios />} />}
           <Route path="/ajustes" element={<Ajustes />} />
           <Route path="*" element={<Navigate to="/vender" replace />} />
         </Routes>

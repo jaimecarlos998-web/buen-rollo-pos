@@ -103,6 +103,7 @@ function StockDueno() {
         <div className="tarjeta p-3"><div className="etiqueta">Stock a costo</div><div className="text-lg font-bold num">{$(valor.costo)}</div></div>
         <div className="tarjeta p-3"><div className="etiqueta">Stock a venta</div><div className="text-lg font-bold num">{$(valor.venta)}</div></div>
       </div>
+      <Link to="/importar-precios" className="btn-secundario w-full py-2 text-sm"><Icono n="subir" className="w-4 h-4" /> Importar precios de venta desde Excel</Link>
       <div className="flex gap-2">
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Buscar…" className="campo" />
         <button onClick={() => setEditando('nuevo')} className="btn-primario px-3" aria-label="Nuevo producto"><Icono n="sumar" /></button>
