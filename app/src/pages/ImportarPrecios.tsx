@@ -31,9 +31,9 @@ function detectar(filas: unknown[][]): Mapeo {
 
 /** Descarga la lista actual en Excel para completar los precios nuevos */
 function descargarPlantilla(productos: Producto[]) {
-  const filas = productos.map((p) => ({ SKU: p.sku, Producto: p.nombre, Categoría: p.categoria ?? '', 'Código de barras': p.codigo_barras ?? '', Costo: p.costo ?? '', 'Precio venta': p.precio }))
+  const filas = [...productos].sort((a, b) => a.nombre.localeCompare(b.nombre)).map((p) => ({ Producto: p.nombre, 'Precio venta': p.precio }))
   const hoja = XLSX.utils.json_to_sheet(filas)
-  hoja['!cols'] = [{ wch: 10 }, { wch: 45 }, { wch: 22 }, { wch: 16 }, { wch: 12 }, { wch: 12 }]
+  hoja['!cols'] = [{ wch: 45 }, { wch: 14 }]
   const libro = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(libro, hoja, 'Precios')
   XLSX.writeFile(libro, `Buen Rollo - precios ${hoyISO()}.xlsx`)
@@ -145,10 +145,10 @@ export default function ImportarPrecios() {
       <h1 className="text-xl font-bold">Importar precios de venta</h1>
 
       <div className="tarjeta p-3 space-y-2">
-        <p className="text-sm text-stone-600">La forma más fácil: descargá la lista actual, cambiá la columna <b>Precio venta</b> (y si querés <b>Costo</b>) en Excel o Google Sheets, y subila de nuevo.</p>
+        <p className="text-sm text-stone-600">La forma más fácil: descargá la lista actual, cambiá la columna <b>Precio venta</b> en Excel o Google Sheets, y subila de nuevo.</p>
         <button onClick={() => descargarPlantilla(productos)} disabled={!productos.length} className="btn-secundario w-full"><Icono n="abajo" /> 1. Descargar lista actual ({productos.length} productos)</button>
         <label className="btn-primario w-full cursor-pointer"><Icono n="subir" /> 2. Subir Excel con los precios nuevos<input type="file" accept=".xlsx,.xls,.csv,.ods" className="hidden" onChange={(e) => { alArchivo(e.target.files?.[0]); e.target.value = '' }} /></label>
-        <p className="text-xs text-stone-500">También sirve cualquier Excel con el nombre (o SKU) y el precio de cada producto.</p>
+        <p className="text-xs text-stone-500">La lista trae solo nombre y precio. También sirve cualquier Excel con esas dos columnas.</p>
       </div>
 
       {msg && <p className={`rounded-xl px-3 py-2 ${msg.ok ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'}`}>{msg.t}</p>}
